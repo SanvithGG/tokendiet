@@ -70,8 +70,13 @@ fn tool_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Option<(usize, us
         return None;
     }
     let matches = a.intersection(b).count();
-    let min_len = a.len().min(b.len());
-    if (matches as f64 / min_len as f64) >= TOOL_OVERLAP_THRESHOLD {
+    let union = a.union(b).count();
+    if union == 0 {
+        return None;
+    }
+    // Use Jaccard similarity (intersection / union) so a large server sharing 2 generic
+    // tool names (e.g. `search`, `list`) with a tiny 3-tool server does not false-positive.
+    if (matches as f64 / union as f64) >= TOOL_OVERLAP_THRESHOLD {
         Some((matches, b.len()))
     } else {
         None
@@ -256,5 +261,30 @@ mod tests {
         let dup = findings.iter().find(|f| f.name == "beta_browser").unwrap();
         assert_eq!(dup.duplicate_of.as_deref(), Some("alpha_tools"));
         assert_eq!(dup.duplicate_overlap, Some((3, 4)));
+    }
+
+    #[test]
+    fn large_server_sharing_generic_tools_does_not_false_positive() {
+        let catalog = Catalog::load_embedded();
+        let big_tools: Vec<String> = (0..50)
+            .map(|i| format!("tool_{i}"))
+            .chain(["search".into(), "list".into()])
+            .collect();
+        let big_refs: Vec<&str> = big_tools.iter().map(String::as_str).collect();
+        let mut findings = vec![
+            sample_finding("Antigravity", "huge_platform", 15000, &big_refs, &catalog),
+            sample_finding(
+                "Antigravity",
+                "tiny_lookup",
+                800,
+                &["search", "list", "get"],
+                &catalog,
+            ),
+        ];
+
+        annotate_duplicates_and_suggestions(&mut findings, &catalog);
+
+        let tiny = findings.iter().find(|f| f.name == "tiny_lookup").unwrap();
+        assert!(tiny.duplicate_of.is_none());
     }
 }

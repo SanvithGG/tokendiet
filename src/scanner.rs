@@ -194,10 +194,17 @@ fn scan_custom_root(
     skills: &mut Vec<SkillSummary>,
     scanned_paths: &mut Vec<PathBuf>,
 ) {
+    let mut seen_custom: BTreeSet<String> = BTreeSet::new();
+
     let mcp_dir = root.join("mcp");
     if mcp_dir.is_dir() {
         scanned_paths.push(mcp_dir.clone());
         scan_mcp_schema_dir("Custom", &mcp_dir, catalog, mcp_servers);
+        for s in mcp_servers.iter() {
+            if s.client == "Custom" {
+                seen_custom.insert(s.name.clone());
+            }
+        }
     }
 
     let skills_dir = root.join("skills");
@@ -207,7 +214,7 @@ fn scan_custom_root(
         let p = root.join(candidate);
         if p.is_file() {
             scanned_paths.push(p.clone());
-            scan_mcp_config_json("Custom", &p, catalog, mcp_servers);
+            scan_mcp_config_json_dedup("Custom", &p, catalog, &mut seen_custom, mcp_servers);
         }
     }
 }
@@ -393,23 +400,28 @@ fn collect_skill_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Extracts ONLY `name` and `description` from YAML frontmatter of a SKILL.md file.
 fn extract_skill_frontmatter(content: &str) -> Option<(String, String)> {
-    let trimmed = content
-        .strip_prefix("---\r\n")
-        .or_else(|| content.strip_prefix("---\n"))?;
-    let end = trimmed.find("\n---")?;
-    let block = &trimmed[..end];
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
 
     let mut name = String::new();
     let mut desc = String::new();
     let mut in_desc = false;
+    let mut closed = false;
 
-    for line in block.lines() {
+    for line in lines {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
         if let Some(rest) = line.strip_prefix("name:") {
             name = rest.trim().trim_matches('"').trim_matches('\'').to_string();
             in_desc = false;
         } else if let Some(rest) = line.strip_prefix("description:") {
             let val = rest.trim();
-            if val == ">-" || val == ">" || val == "|-" || val == "|" {
+            if matches!(val, ">-" | ">" | ">+" | "|-" | "|" | "|+") {
                 in_desc = true;
             } else {
                 desc = val.trim_matches('"').trim_matches('\'').to_string();
@@ -425,7 +437,7 @@ fn extract_skill_frontmatter(content: &str) -> Option<(String, String)> {
         }
     }
 
-    if name.is_empty() && desc.is_empty() {
+    if !closed || (name.is_empty() && desc.is_empty()) {
         None
     } else {
         Some((name, desc))
@@ -518,5 +530,40 @@ mod tests {
         assert_eq!(skills[0].client, "Claude Code");
         assert_eq!(skills[0].skill_count, 1);
         assert!(skills[0].tokens_per_turn > 0);
+    }
+
+    #[test]
+    fn frontmatter_handles_bom_crlf_plus_scalars_and_embedded_dashes() {
+        let bom_crlf = "\u{feff}---\r\nname: win-skill\r\ndescription: |+\r\n  Line one\r\n  Line with --- dashes\r\n---\r\n# Body\r\n";
+        assert_eq!(
+            extract_skill_frontmatter(bom_crlf),
+            Some((
+                "win-skill".to_string(),
+                "Line one Line with --- dashes".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn custom_root_skips_config_only_entry_already_measured_in_mcp_dir() {
+        let dir = tempdir().unwrap();
+        let mcp = dir.path().join("mcp").join("github");
+        fs::create_dir_all(&mcp).unwrap();
+        fs::write(mcp.join("list_prs.json"), r#"{"name":"list_prs"}"#).unwrap();
+        fs::write(
+            dir.path().join("mcp.json"),
+            r#"{"mcpServers":{"github":{"command":"npx"},"slack":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+
+        let report = scan_local_setup(Some(dir.path()), None);
+        assert_eq!(report.mcp_servers.len(), 2);
+        assert_eq!(report.duplicate_count, 0);
+        let gh = report
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == "github")
+            .unwrap();
+        assert!(gh.measured);
     }
 }

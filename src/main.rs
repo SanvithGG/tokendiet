@@ -72,7 +72,8 @@ fn main() {
         Some(Commands::Skills { top }) => match cli.format {
             OutputFormat::Json => serde_json::to_string_pretty(&report.skills)
                 .expect("serializing skills cannot fail"),
-            _ => render::render_skills(&report, top, use_color),
+            OutputFormat::Markdown => render::render_skills_markdown(&report, top),
+            OutputFormat::Table => render::render_skills(&report, top, use_color),
         },
         None => match cli.format {
             OutputFormat::Table => render::render_table(&report, use_color, cli.all),
