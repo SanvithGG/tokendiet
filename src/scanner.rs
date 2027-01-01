@@ -1,9 +1,18 @@
 use crate::catalog::{annotate_duplicates_and_suggestions, Catalog};
 use crate::model::{AuditReport, McpServerFinding, SkillSummary};
 use crate::tokens::{estimate_tokens, ESTIMATED_DEFAULT_SERVER_TOKENS};
-use serde_json::Value;
-use std::fs;
+use serde::de::IgnoredAny;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+struct McpConfigKeys {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: Option<BTreeMap<String, IgnoredAny>>,
+}
 
 /// Runs a strictly read-only audit of local AI coding agent configs.
 /// Never reads or prints secrets, env vars, headers, or credentials.
@@ -40,12 +49,20 @@ pub fn scan_local_setup(custom_root: Option<&Path>) -> AuditReport {
             &mut scanned_paths,
         );
 
-        // 3. Claude Code (~/.claude.json)
+        // 3. Claude Code (~/.claude.json + ~/.claude/skills)
         let claude_json = home.join(".claude.json");
         if claude_json.is_file() {
             scanned_paths.push(claude_json.clone());
             scan_mcp_config_json("Claude Code", &claude_json, &catalog, &mut mcp_servers);
         }
+        let claude_skills = home.join(".claude").join("skills");
+        scan_skills_roots(
+            "Claude Code",
+            &claude_skills,
+            None,
+            &mut skills,
+            &mut scanned_paths,
+        );
 
         // 4. Cursor (~/.cursor/mcp.json)
         let cursor_json = home.join(".cursor").join("mcp.json");
@@ -170,14 +187,16 @@ fn scan_mcp_config_json(
     catalog: &Catalog,
     out: &mut Vec<McpServerFinding>,
 ) {
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(file) = File::open(path) else {
         return;
     };
-    let Ok(json) = serde_json::from_str::<Value>(&content) else {
+    let reader = BufReader::new(file);
+    // Stream through serde using IgnoredAny so server values (env, headers, args, secrets)
+    // are skipped during parsing and never materialized in memory.
+    let Ok(config) = serde_json::from_reader::<_, McpConfigKeys>(reader) else {
         return;
     };
-    // Only inspect server *keys* under `mcpServers` — never touch env/headers/args/secrets.
-    let Some(servers) = json.get("mcpServers").and_then(|v| v.as_object()) else {
+    let Some(servers) = config.mcp_servers else {
         return;
     };
 
@@ -356,5 +375,45 @@ mod tests {
         assert_eq!(report.mcp_servers.len(), 2);
         assert_eq!(report.duplicate_count, 1);
         assert!(report.total_estimated_savings > 0);
+    }
+
+    #[test]
+    fn mcp_config_json_extracts_only_keys_and_skips_values() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        fs::write(
+            &cfg,
+            r#"{"mcpServers":{"github":{"command":"npx","env":{"TOKEN":"dummy-value"}}},"other":{"ignored":true}}"#,
+        )
+        .unwrap();
+
+        let catalog = Catalog::load_embedded();
+        let mut out = Vec::new();
+        scan_mcp_config_json("Claude Code", &cfg, &catalog, &mut out);
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "github");
+        assert!(!out[0].measured);
+    }
+
+    #[test]
+    fn scan_skills_roots_finds_claude_style_skills() {
+        let dir = tempdir().unwrap();
+        let skills_dir = dir.path().join(".claude").join("skills");
+        fs::create_dir_all(skills_dir.join("my-skill")).unwrap();
+        fs::write(
+            skills_dir.join("my-skill").join("SKILL.md"),
+            "---\nname: my-skill\ndescription: Helps run checks.\n---\n# Body\n",
+        )
+        .unwrap();
+
+        let mut skills = Vec::new();
+        let mut scanned = Vec::new();
+        scan_skills_roots("Claude Code", &skills_dir, None, &mut skills, &mut scanned);
+
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].client, "Claude Code");
+        assert_eq!(skills[0].skill_count, 1);
+        assert!(skills[0].tokens_per_turn > 0);
     }
 }
