@@ -2,7 +2,7 @@
 name = "tokendiet"
 version = "0.1.0"
 edition = "2021"
-description = "Audit your local AI coding agent setup (Claude Code, Cursor, Codex, Antigravity) to measure per-turn token tax, catch duplicate MCP servers, and get lower-token alternatives."
+description = "Audit your local AI coding agent setup (Claude Code, Claude Desktop, Cursor, Antigravity) to measure per-turn token tax, catch duplicate MCP servers, and get lower-token alternatives."
 license = "MIT"
 repository = "https://github.com/SanvithGG/tokendiet"
 readme = "README.md"
