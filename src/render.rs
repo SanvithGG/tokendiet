@@ -1,4 +1,4 @@
-use crate::model::AuditReport;
+use crate::model::{AuditReport, McpServerFinding};
 
 struct Palette {
     color: bool,
@@ -23,6 +23,10 @@ impl Palette {
 
     fn cyan(&self, text: &str) -> String {
         self.paint("1;36", text)
+    }
+
+    fn magenta(&self, text: &str) -> String {
+        self.paint("1;35", text)
     }
 
     fn green(&self, text: &str) -> String {
@@ -54,31 +58,21 @@ fn fmt_num(n: usize) -> String {
     out.chars().rev().collect()
 }
 
-/// Renders a visual progress bar using linear scale for summary percentages.
-fn linear_bar(value: usize, max: usize, width: usize) -> String {
-    if max == 0 || value == 0 {
-        return "░".repeat(width);
+/// Linear horizontal bar using a thin line glyph (`━`/`─`) so stacked rows stay readable.
+fn linear_bar(value: usize, total: usize, width: usize) -> String {
+    if total == 0 || value == 0 {
+        return "─".repeat(width);
     }
-    let filled = ((value as f64 / max as f64) * width as f64)
+    let filled = ((value as f64 / total as f64) * width as f64)
         .round()
         .clamp(1.0, width as f64) as usize;
-    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+    format!("{}{}", "━".repeat(filled), "─".repeat(width - filled))
 }
 
-/// Renders a square-root-scaled bar so skewed distributions (e.g. one 300-tool server
-/// alongside several 20-tool servers) remain readable instead of collapsing to 1 cell.
-fn share_bar(value: usize, max: usize, width: usize) -> String {
-    if max == 0 || value == 0 {
-        return "░".repeat(width);
-    }
-    let ratio = (value as f64 / max as f64).sqrt();
-    let filled = (ratio * width as f64).round().clamp(1.0, width as f64) as usize;
-    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
-}
-
-fn severity_color<'a>(p: &'a Palette, tokens: usize, is_dup: bool) -> impl Fn(&str) -> String + 'a {
+/// Red/yellow/green strictly represent **cost** (duplicates get a dedicated magenta DUP tag).
+fn cost_color<'a>(p: &'a Palette, tokens: usize) -> impl Fn(&str) -> String + 'a {
     move |text: &str| {
-        if is_dup || tokens >= 15_000 {
+        if tokens >= 15_000 {
             p.red(text)
         } else if tokens >= 5_000 {
             p.yellow(text)
@@ -100,10 +94,9 @@ fn fmt_pct(part: usize, total: usize) -> String {
     }
 }
 
-const RULE_WIDTH: usize = 114;
+const RULE_WIDTH: usize = 112;
 const BOX_INNER_WIDTH: usize = 86;
 
-/// Pads a box line using plain visible character length so ANSI codes never misalign the border.
 fn box_line(p: &Palette, plain_len: usize, content: String) -> String {
     let pad = BOX_INNER_WIDTH.saturating_sub(plain_len);
     format!(
@@ -115,7 +108,7 @@ fn box_line(p: &Palette, plain_len: usize, content: String) -> String {
     )
 }
 
-pub fn render_table(report: &AuditReport, use_color: bool) -> String {
+pub fn render_table(report: &AuditReport, use_color: bool, show_all: bool) -> String {
     let p = Palette { color: use_color };
     let rule = "─".repeat(RULE_WIDTH);
     let mut out = String::new();
@@ -126,7 +119,6 @@ pub fn render_table(report: &AuditReport, use_color: bool) -> String {
         return out;
     }
 
-    // Header banner
     out.push('\n');
     out.push_str(&format!(
         "  {} {}  {}\n",
@@ -136,163 +128,281 @@ pub fn render_table(report: &AuditReport, use_color: bool) -> String {
     ));
     out.push_str(&format!("  {}\n\n", p.dim(&rule)));
 
-    let max_mcp = report
+    let mut hidden_small = 0usize;
+    let mut hidden_tokens = 0usize;
+
+    // Group MCP servers & skills per client so totals are never misleadingly conflated.
+    for ct in &report.client_totals {
+        let ctx_pct = (ct.total_tokens as f64 / 200_000.0) * 100.0;
+        let client_header = format!(
+            "{}  ({} tok/turn · ~{:.0}% of 200k ctx)",
+            ct.client,
+            fmt_num(ct.total_tokens),
+            ctx_pct
+        );
+        out.push_str(&format!("  {}\n", p.bold(&client_header)));
+        out.push_str(&format!("  {}\n", p.dim(&rule)));
+
+        let client_mcps: Vec<&McpServerFinding> = report
+            .mcp_servers
+            .iter()
+            .filter(|s| s.client == ct.client)
+            .collect();
+
+        if !client_mcps.is_empty() {
+            let col_header = format!(
+                "  {:<31} {:>5}  {:>9}  {:<13}  {}",
+                "MCP SERVER", "TOOLS", "TOK/TURN", "SHARE", "SUGGESTION"
+            );
+            out.push_str(&format!("{}\n", p.dim(&col_header)));
+
+            for s in &client_mcps {
+                let pct_val = if ct.total_tokens > 0 {
+                    (s.tokens_per_turn as f64 / ct.total_tokens as f64) * 100.0
+                } else {
+                    0.0
+                };
+                if !show_all && s.duplicate_of.is_none() && s.suggestion.is_none() && pct_val < 1.0
+                {
+                    hidden_small += 1;
+                    hidden_tokens += s.tokens_per_turn;
+                    continue;
+                }
+
+                let tools = if s.measured {
+                    s.tool_count.to_string()
+                } else {
+                    "?".to_string()
+                };
+                let tok_plain = if s.measured {
+                    fmt_num(s.tokens_per_turn)
+                } else {
+                    format!("~{}", fmt_num(s.tokens_per_turn))
+                };
+
+                let is_dup = s.duplicate_of.is_some();
+                let name_styled = if is_dup {
+                    let short = truncate(&s.name, 25);
+                    let plain = format!("{short} DUP");
+                    let pad = 31usize.saturating_sub(plain.chars().count());
+                    format!("{short} {}{}", p.magenta("DUP"), " ".repeat(pad))
+                } else {
+                    format!("{:<31}", truncate(&s.name, 31))
+                };
+
+                let share = linear_bar(s.tokens_per_turn, ct.total_tokens, 8);
+                let pct_str = fmt_pct(s.tokens_per_turn, ct.total_tokens);
+                let paint_cost = cost_color(&p, s.tokens_per_turn);
+                let tok_padded = format!("{tok_plain:>9}");
+
+                let sug = match &s.suggestion {
+                    Some(sg) => format!(
+                        "{} {}",
+                        sg.alternative,
+                        p.bold_green(&format!("(-{})", fmt_num(sg.estimated_savings_tokens)))
+                    ),
+                    None => p.dim("—"),
+                };
+
+                out.push_str(&format!(
+                    "  {} {:>5}  {}  {} {}  {}\n",
+                    name_styled,
+                    tools,
+                    paint_cost(&tok_padded),
+                    paint_cost(&share),
+                    p.dim(&pct_str),
+                    sug
+                ));
+            }
+        }
+
+        if let Some(sk) = report.skills.iter().find(|k| k.client == ct.client) {
+            let share = linear_bar(sk.tokens_per_turn, ct.total_tokens, 8);
+            let pct_str = fmt_pct(sk.tokens_per_turn, ct.total_tokens);
+            let paint_cost = cost_color(&p, sk.tokens_per_turn);
+            let tok_padded = format!("{:>9}", fmt_num(sk.tokens_per_turn));
+            out.push_str(&format!(
+                "  {:<31} {:>5}  {}  {} {}  {}\n",
+                "Installed skills (frontmatter)",
+                sk.skill_count,
+                paint_cost(&tok_padded),
+                paint_cost(&share),
+                p.dim(&pct_str),
+                p.dim("Run `tokendiet skills` to see heaviest")
+            ));
+        }
+
+        if hidden_small > 0 {
+            out.push_str(&format!(
+                "  {}\n",
+                p.dim(&format!(
+                    "… {hidden_small} small server(s) (<1%, ~{} tok/turn) hidden — pass --all to expand",
+                    fmt_num(hidden_tokens)
+                ))
+            ));
+            hidden_small = 0;
+            hidden_tokens = 0;
+        }
+
+        // Client subtotal line
+        let mcp_pct = if ct.mcp_tokens > 0 {
+            (ct.mcp_savings as f64 / ct.mcp_tokens as f64) * 100.0
+        } else {
+            0.0
+        };
+        if ct.mcp_savings > 0 {
+            out.push_str(&format!(
+                "  {}\n",
+                p.dim(&format!(
+                    "Subtotal MCP savings: -{} of {} MCP tokens ({:.0}%)",
+                    fmt_num(ct.mcp_savings),
+                    fmt_num(ct.mcp_tokens),
+                    mcp_pct
+                ))
+            ));
+        }
+        out.push('\n');
+    }
+
+    // Top 3 highest-impact actions inside the rounded summary box
+    let mut top_actions: Vec<&McpServerFinding> = report
         .mcp_servers
         .iter()
-        .map(|s| s.tokens_per_turn)
-        .max()
-        .unwrap_or(1);
+        .filter(|s| s.suggestion.is_some())
+        .collect();
+    top_actions.sort_by(|a, b| {
+        b.suggestion
+            .as_ref()
+            .unwrap()
+            .estimated_savings_tokens
+            .cmp(&a.suggestion.as_ref().unwrap().estimated_savings_tokens)
+    });
+    top_actions.truncate(3);
 
-    if !report.mcp_servers.is_empty() {
-        let header = format!(
-            "  {:<28} {:<15} {:>5}  {:>9}  {:<13}  {}",
-            "MCP SERVER", "CLIENT", "TOOLS", "TOK/TURN", "SHARE", "SUGGESTION"
-        );
-        out.push_str(&format!("{}\n", p.bold(&header)));
-        out.push_str(&format!("  {}\n", p.dim(&rule)));
-
-        for s in &report.mcp_servers {
-            let tools = if s.measured {
-                s.tool_count.to_string()
-            } else {
-                "~est".to_string()
-            };
-            let is_dup = s.duplicate_of.is_some();
-            let raw_name = if is_dup {
-                format!("{} (dup!)", s.name)
-            } else {
-                s.name.clone()
-            };
-            let name_padded = format!("{:<28}", truncate(&raw_name, 28));
-            let name_styled = if is_dup {
-                p.red(&name_padded)
-            } else {
-                name_padded
-            };
-
-            let share = share_bar(s.tokens_per_turn, max_mcp, 8);
-            let pct_str = fmt_pct(s.tokens_per_turn, report.total_tokens_per_turn);
-            let paint_sev = severity_color(&p, s.tokens_per_turn, is_dup);
-            let tok_str = format!("{:>9}", fmt_num(s.tokens_per_turn));
-
-            let sug = match &s.suggestion {
-                Some(sg) => format!(
-                    "{} {}",
-                    sg.alternative,
-                    p.bold_green(&format!("(-{})", fmt_num(sg.estimated_savings_tokens)))
-                ),
-                None => p.dim("—"),
-            };
-
-            out.push_str(&format!(
-                "  {} {} {:>5}  {}  {} {}  {}\n",
-                name_styled,
-                p.dim(&format!("{:<15}", truncate(&s.client, 15))),
-                tools,
-                paint_sev(&tok_str),
-                paint_sev(&share),
-                p.dim(&pct_str),
-                sug
-            ));
-        }
-        out.push('\n');
-    }
-
-    if !report.skills.is_empty() {
-        out.push_str(&format!("  {}\n", p.bold("SKILLS FRONTMATTER")));
-        out.push_str(&format!("  {}\n", p.dim(&rule)));
-        for sk in &report.skills {
-            let pct_str = fmt_pct(sk.tokens_per_turn, report.total_tokens_per_turn);
-            let share = share_bar(sk.tokens_per_turn, max_mcp, 8);
-            out.push_str(&format!(
-                "  {:<28} {} {:>5}  {:>9}  {} {}  {}\n",
-                "Installed skills",
-                p.dim(&format!("{:<15}", truncate(&sk.client, 15))),
-                sk.skill_count,
-                fmt_num(sk.tokens_per_turn),
-                p.dim(&share),
-                p.dim(&pct_str),
-                p.dim("Prune unused skills to reduce description overhead")
-            ));
-        }
-        out.push('\n');
-    }
-
-    let pct = if report.total_tokens_per_turn > 0 {
-        (report.total_estimated_savings as f64 / report.total_tokens_per_turn as f64) * 100.0
-    } else {
-        0.0
-    };
-    let savings_bar = linear_bar(
-        report.total_estimated_savings,
-        report.total_tokens_per_turn,
-        18,
-    );
-
-    // Properly closed summary box (width aligned independent of ANSI codes)
     let border = "─".repeat(BOX_INNER_WIDTH + 4);
     out.push_str(&format!("  {}\n", p.dim(&format!("╭{border}╮"))));
 
-    let line1_val = format!("{} tokens/turn", fmt_num(report.total_tokens_per_turn));
-    let line1_note = "(if eagerly loaded)";
-    let line1_plain = format!("{:<23}{}  {}", "Schema surface:", line1_val, line1_note);
-    out.push_str(&box_line(
-        &p,
-        line1_plain.chars().count(),
-        format!(
-            "{:<23}{}  {}",
-            "Schema surface:",
-            p.bold(&line1_val),
-            p.dim(line1_note)
-        ),
-    ));
+    let title = "TOP ACTIONS";
+    out.push_str(&box_line(&p, title.len(), p.bold(title)));
 
-    let sav_text = format!("-{} ({:.0}%)", fmt_num(report.total_estimated_savings), pct);
-    let dup_text = if report.duplicate_count > 0 {
-        format!("{} dup(s)", report.duplicate_count)
+    if top_actions.is_empty() {
+        let msg = "No high-impact swaps detected — setup looks lean.";
+        out.push_str(&box_line(&p, msg.len(), p.green(msg)));
     } else {
-        "0 dups".to_string()
-    };
-    let line2_plain = format!(
-        "{:<23}{:<18}  {}  {}",
-        "Potential MCP savings:", sav_text, savings_bar, dup_text
-    );
-    out.push_str(&box_line(
-        &p,
-        line2_plain.chars().count(),
-        format!(
-            "{:<23}{}  {}  {}",
-            "Potential MCP savings:",
-            p.bold_green(&format!("{:<18}", sav_text)),
-            p.green(&savings_bar),
-            if report.duplicate_count > 0 {
-                p.red(&dup_text)
-            } else {
-                p.dim(&dup_text)
-            }
-        ),
-    ));
+        for (i, s) in top_actions.iter().enumerate() {
+            let sg = s.suggestion.as_ref().unwrap();
+            let sav = format!("-{}", fmt_num(sg.estimated_savings_tokens));
+            let label = format!("{}. {} ({})", i + 1, s.name, s.client);
+            let max_alt = BOX_INNER_WIDTH.saturating_sub(label.chars().count() + sav.len() + 6);
+            let alt = truncate(&sg.alternative, max_alt);
+            let plain = format!("{label} → {alt}  {sav}");
+            out.push_str(&box_line(
+                &p,
+                plain.chars().count(),
+                format!(
+                    "{} {} {}  {}",
+                    p.bold(&label),
+                    p.dim("→"),
+                    alt,
+                    p.bold_green(&sav)
+                ),
+            ));
+        }
+    }
+
+    if report.total_mcp_tokens > 0 {
+        let mcp_pct =
+            (report.total_estimated_savings as f64 / report.total_mcp_tokens as f64) * 100.0;
+        let sav_bar = linear_bar(report.total_estimated_savings, report.total_mcp_tokens, 16);
+        let sav_txt = format!(
+            "-{} of {} MCP ({:.0}%)",
+            fmt_num(report.total_estimated_savings),
+            fmt_num(report.total_mcp_tokens),
+            mcp_pct
+        );
+        let dup_txt = if report.duplicate_count > 0 {
+            format!("{} dup(s)", report.duplicate_count)
+        } else {
+            "0 dups".to_string()
+        };
+        let plain = format!("{sav_txt}  {sav_bar}  {dup_txt}");
+        out.push_str(&box_line(
+            &p,
+            plain.chars().count(),
+            format!(
+                "{}  {}  {}",
+                p.bold_green(&sav_txt),
+                p.green(&sav_bar),
+                if report.duplicate_count > 0 {
+                    p.magenta(&dup_txt)
+                } else {
+                    p.dim(&dup_txt)
+                }
+            ),
+        ));
+    }
 
     out.push_str(&format!("  {}\n", p.dim(&format!("╰{border}╯"))));
     out.push_str(&format!(
         "  {}\n",
-        p.dim("Read-only audit · Zero network calls · Secrets skipped via streaming IgnoredAny")
+        p.dim("Read-only audit · Zero network · ? / ~650 = config-only fallback (no schema on disk) · IgnoredAny skips secrets")
     ));
+    out
+}
+
+pub fn render_skills(report: &AuditReport, top: usize, use_color: bool) -> String {
+    let p = Palette { color: use_color };
+    let rule = "─".repeat(78);
+    let mut out = String::new();
+
+    if report.skills.is_empty() {
+        out.push_str(&p.yellow("No installed skills found.\n"));
+        return out;
+    }
+
+    out.push('\n');
+    out.push_str(&format!(
+        "  {} {}  {}\n",
+        p.cyan("◆ tokendiet skills"),
+        p.dim(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+        p.dim(&format!("top {top} heaviest skill descriptions"))
+    ));
+    out.push_str(&format!("  {}\n\n", p.dim(&rule)));
+
+    for sk in &report.skills {
+        out.push_str(&format!(
+            "  {}  ({} skills · {} tokens/turn)\n",
+            p.bold(&sk.client),
+            sk.skill_count,
+            fmt_num(sk.tokens_per_turn)
+        ));
+        out.push_str(&format!("  {}\n", p.dim(&rule)));
+        let max_tok = sk.top_skills.first().map(|e| e.tokens).unwrap_or(1);
+        for entry in sk.top_skills.iter().take(top) {
+            let b = linear_bar(entry.tokens, max_tok, 12);
+            let paint_cost = cost_color(&p, entry.tokens * 30);
+            out.push_str(&format!(
+                "  {:<42}  {:>6} tok  {}\n",
+                truncate(&entry.name, 42),
+                fmt_num(entry.tokens),
+                paint_cost(&b)
+            ));
+        }
+        out.push('\n');
+    }
+
     out
 }
 
 pub fn render_markdown(report: &AuditReport) -> String {
     let mut out = String::new();
-    let pct = if report.total_tokens_per_turn > 0 {
-        (report.total_estimated_savings as f64 / report.total_tokens_per_turn as f64) * 100.0
+    let mcp_pct = if report.total_mcp_tokens > 0 {
+        (report.total_estimated_savings as f64 / report.total_mcp_tokens as f64) * 100.0
     } else {
         0.0
     };
 
-    out.push_str(&format!(
-        "### tokendiet Audit — ~{} tokens/turn overhead\n\n",
-        fmt_num(report.total_tokens_per_turn)
-    ));
+    out.push_str("### tokendiet Audit\n\n");
     out.push_str("| Source | Client | Tools | Tokens/turn | Suggestion |\n");
     out.push_str("| --- | --- | ---: | ---: | --- |\n");
 
@@ -300,10 +410,15 @@ pub fn render_markdown(report: &AuditReport) -> String {
         let tools = if s.measured {
             s.tool_count.to_string()
         } else {
-            "~est".to_string()
+            "?".to_string()
+        };
+        let tok = if s.measured {
+            fmt_num(s.tokens_per_turn)
+        } else {
+            format!("~{}", fmt_num(s.tokens_per_turn))
         };
         let name = if s.duplicate_of.is_some() {
-            format!("`{}` (dup)", s.name)
+            format!("`{}` (DUP)", s.name)
         } else {
             format!("`{}`", s.name)
         };
@@ -317,17 +432,13 @@ pub fn render_markdown(report: &AuditReport) -> String {
         };
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
-            name,
-            s.client,
-            tools,
-            fmt_num(s.tokens_per_turn),
-            sug
+            name, s.client, tools, tok, sug
         ));
     }
 
     for sk in &report.skills {
         out.push_str(&format!(
-            "| *Installed skills* | {} | {} | {} | Prune unused skills |\n",
+            "| *Installed skills* | {} | {} | {} | Run `tokendiet skills` |\n",
             sk.client,
             sk.skill_count,
             fmt_num(sk.tokens_per_turn)
@@ -335,9 +446,10 @@ pub fn render_markdown(report: &AuditReport) -> String {
     }
 
     out.push_str(&format!(
-        "\n**Potential MCP savings:** `-{}` tokens/turn (**{:.0}%** reduction)\n",
+        "\n**Potential MCP savings:** `-{}` of `{}` MCP tokens (**{:.0}%** reduction)\n",
         fmt_num(report.total_estimated_savings),
-        pct
+        fmt_num(report.total_mcp_tokens),
+        mcp_pct
     ));
     out
 }

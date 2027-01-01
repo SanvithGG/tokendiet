@@ -1,9 +1,9 @@
 use crate::catalog::{annotate_duplicates_and_suggestions, Catalog};
-use crate::model::{AuditReport, McpServerFinding, SkillSummary};
+use crate::model::{AuditReport, ClientTotal, McpServerFinding, SkillEntry, SkillSummary};
 use crate::tokens::{estimate_tokens, ESTIMATED_DEFAULT_SERVER_TOKENS};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,8 @@ struct McpConfigKeys {
 }
 
 /// Runs a strictly read-only audit of local AI coding agent configs.
-/// Never reads or prints secrets, env vars, headers, or credentials.
-pub fn scan_local_setup(custom_root: Option<&Path>) -> AuditReport {
+/// Never retains, logs, or prints secrets, env vars, headers, or credentials.
+pub fn scan_local_setup(custom_root: Option<&Path>, client_filter: Option<&str>) -> AuditReport {
     let catalog = Catalog::load_embedded();
     let mut mcp_servers = Vec::new();
     let mut skills = Vec::new();
@@ -71,17 +71,97 @@ pub fn scan_local_setup(custom_root: Option<&Path>) -> AuditReport {
             scan_mcp_config_json("Cursor", &cursor_json, &catalog, &mut mcp_servers);
         }
 
-        // 5. Claude Desktop config (platform config dir)
+        // 5. Claude Desktop config (standard AppData + Windows MSIX Packages path)
+        let mut desktop_seen: BTreeSet<String> = BTreeSet::new();
         if let Some(config_dir) = dirs::config_dir() {
             let desktop_json = config_dir.join("Claude").join("claude_desktop_config.json");
             if desktop_json.is_file() {
                 scanned_paths.push(desktop_json.clone());
-                scan_mcp_config_json("Claude Desktop", &desktop_json, &catalog, &mut mcp_servers);
+                scan_mcp_config_json_dedup(
+                    "Claude Desktop",
+                    &desktop_json,
+                    &catalog,
+                    &mut desktop_seen,
+                    &mut mcp_servers,
+                );
+            }
+        }
+        if let Some(local_data) = dirs::data_local_dir() {
+            let packages = local_data.join("Packages");
+            if let Ok(entries) = fs::read_dir(packages) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.starts_with("Claude_") {
+                        continue;
+                    }
+                    let msix_cfg = entry
+                        .path()
+                        .join("LocalCache")
+                        .join("Roaming")
+                        .join("Claude")
+                        .join("claude_desktop_config.json");
+                    if msix_cfg.is_file() {
+                        scanned_paths.push(msix_cfg.clone());
+                        scan_mcp_config_json_dedup(
+                            "Claude Desktop",
+                            &msix_cfg,
+                            &catalog,
+                            &mut desktop_seen,
+                            &mut mcp_servers,
+                        );
+                    }
+                }
             }
         }
     }
 
+    if let Some(filter) = client_filter {
+        let f_lower = filter.to_ascii_lowercase();
+        mcp_servers.retain(|s| s.client.to_ascii_lowercase().contains(&f_lower));
+        skills.retain(|s| s.client.to_ascii_lowercase().contains(&f_lower));
+    }
+
     annotate_duplicates_and_suggestions(&mut mcp_servers, &catalog);
+
+    // Compute per-client totals cleanly.
+    let mut client_map: BTreeMap<String, ClientTotal> = BTreeMap::new();
+    for s in &mcp_servers {
+        let entry = client_map
+            .entry(s.client.clone())
+            .or_insert_with(|| ClientTotal {
+                client: s.client.clone(),
+                mcp_tokens: 0,
+                skill_tokens: 0,
+                total_tokens: 0,
+                mcp_savings: 0,
+                duplicate_count: 0,
+            });
+        entry.mcp_tokens += s.tokens_per_turn;
+        entry.total_tokens += s.tokens_per_turn;
+        if let Some(sg) = &s.suggestion {
+            entry.mcp_savings += sg.estimated_savings_tokens;
+        }
+        if s.duplicate_of.is_some() {
+            entry.duplicate_count += 1;
+        }
+    }
+    for sk in &skills {
+        let entry = client_map
+            .entry(sk.client.clone())
+            .or_insert_with(|| ClientTotal {
+                client: sk.client.clone(),
+                mcp_tokens: 0,
+                skill_tokens: 0,
+                total_tokens: 0,
+                mcp_savings: 0,
+                duplicate_count: 0,
+            });
+        entry.skill_tokens += sk.tokens_per_turn;
+        entry.total_tokens += sk.tokens_per_turn;
+    }
+
+    let mut client_totals: Vec<ClientTotal> = client_map.into_values().collect();
+    client_totals.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
 
     let total_mcp_tokens: usize = mcp_servers.iter().map(|s| s.tokens_per_turn).sum();
     let total_skill_tokens: usize = skills.iter().map(|s| s.tokens_per_turn).sum();
@@ -97,6 +177,7 @@ pub fn scan_local_setup(custom_root: Option<&Path>) -> AuditReport {
     AuditReport {
         mcp_servers,
         skills,
+        client_totals,
         total_mcp_tokens,
         total_skill_tokens,
         total_tokens_per_turn: total_mcp_tokens + total_skill_tokens,
@@ -147,7 +228,7 @@ fn scan_mcp_schema_dir(
             continue;
         }
         let server_name = entry.file_name().to_string_lossy().to_string();
-        let mut tool_count = 0usize;
+        let mut tool_names = Vec::new();
         let mut tokens = 0usize;
 
         if let Ok(files) = fs::read_dir(&server_path) {
@@ -157,15 +238,19 @@ fn scan_mcp_schema_dir(
                     continue;
                 }
                 if let Ok(content) = fs::read_to_string(&fp) {
-                    tool_count += 1;
+                    if let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) {
+                        tool_names.push(stem.to_string());
+                    }
                     tokens += estimate_tokens(&content);
                 }
             }
         }
 
-        if tool_count == 0 {
+        if tool_names.is_empty() {
             continue;
         }
+        tool_names.sort();
+        let tool_count = tool_names.len();
 
         out.push(McpServerFinding {
             canonical_key: catalog.canonical_key(&server_name),
@@ -173,9 +258,11 @@ fn scan_mcp_schema_dir(
             client: client.to_string(),
             config_path: server_path,
             tool_count,
+            tool_names,
             measured: true,
             tokens_per_turn: tokens,
             duplicate_of: None,
+            duplicate_overlap: None,
             suggestion: None,
         });
     }
@@ -185,6 +272,17 @@ fn scan_mcp_config_json(
     client: &str,
     path: &Path,
     catalog: &Catalog,
+    out: &mut Vec<McpServerFinding>,
+) {
+    let mut ignored = BTreeSet::new();
+    scan_mcp_config_json_dedup(client, path, catalog, &mut ignored, out);
+}
+
+fn scan_mcp_config_json_dedup(
+    client: &str,
+    path: &Path,
+    catalog: &Catalog,
+    seen_server_names: &mut BTreeSet<String>,
     out: &mut Vec<McpServerFinding>,
 ) {
     let Ok(file) = File::open(path) else {
@@ -201,15 +299,20 @@ fn scan_mcp_config_json(
     };
 
     for server_name in servers.keys() {
+        if !seen_server_names.insert(server_name.clone()) {
+            continue;
+        }
         out.push(McpServerFinding {
             canonical_key: catalog.canonical_key(server_name),
             name: server_name.clone(),
             client: client.to_string(),
             config_path: path.to_path_buf(),
             tool_count: 0,
+            tool_names: Vec::new(),
             measured: false,
             tokens_per_turn: ESTIMATED_DEFAULT_SERVER_TOKENS,
             duplicate_of: None,
+            duplicate_overlap: None,
             suggestion: None,
         });
     }
@@ -252,7 +355,7 @@ fn scan_skills_roots(
             if let Some((name, desc)) = extract_skill_frontmatter(&content) {
                 let cost = estimate_tokens(&format!("{name}: {desc}"));
                 total_tokens += cost;
-                per_skill.push((name, cost));
+                per_skill.push(SkillEntry { name, tokens: cost });
             }
         }
     }
@@ -261,16 +364,15 @@ fn scan_skills_roots(
         return;
     }
 
-    per_skill.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    per_skill.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.name.cmp(&b.name)));
     let skill_count = per_skill.len();
-    let top_skills = per_skill.into_iter().take(5).collect();
 
     out.push(SkillSummary {
         client: client.to_string(),
         directory: skills_dir.to_path_buf(),
         skill_count,
         tokens_per_turn: total_tokens,
-        top_skills,
+        top_skills: per_skill,
     });
 }
 
@@ -371,9 +473,10 @@ mod tests {
         )
         .unwrap();
 
-        let report = scan_local_setup(Some(dir.path()));
+        let report = scan_local_setup(Some(dir.path()), None);
         assert_eq!(report.mcp_servers.len(), 2);
         assert_eq!(report.duplicate_count, 1);
+        assert_eq!(report.client_totals.len(), 1);
         assert!(report.total_estimated_savings > 0);
     }
 
