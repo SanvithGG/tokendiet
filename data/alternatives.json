@@ -2,136 +2,154 @@
   {
     "id": "github",
     "match_names": ["github", "github-mcp", "github_mcp", "github-mcp-server"],
-    "alternative": "gh CLI (zero schema overhead on idle turns)",
+    "alternative": "the `gh` CLI",
     "example": "gh pr list / gh issue view / gh api ...",
     "estimated_savings_pct": 95,
     "kind": "cli-swap",
-    "reason": "Full GitHub MCP schemas add dozens of tool definitions every turn; `gh` is pre-installed and invoked only when needed."
+    "reason": "Check whether gh is installed and authorized for the repositories and operations you need."
   },
   {
     "id": "git",
     "match_names": ["git", "git-mcp", "mcp-server-git"],
-    "alternative": "Native `git` CLI",
+    "alternative": "the local `git` CLI",
     "example": "git status / git diff / git log",
     "estimated_savings_pct": 98,
     "kind": "cli-swap",
-    "reason": "Agents already know `git` natively with zero per-turn MCP schema cost."
+    "reason": "Check whether the agent has local repository and shell access."
   },
   {
     "id": "supabase",
     "match_names": ["supabase", "supabase_mcp", "supabase-mcp", "supabase-mcp-server"],
-    "alternative": "`supabase` CLI + `psql` (or keep only one Supabase MCP)",
+    "alternative": "the Supabase CLI or `psql`",
     "example": "supabase db diff / supabase migration list / psql",
     "estimated_savings_pct": 80,
     "kind": "cli-swap",
-    "reason": "Supabase MCP exposes 20-30 management/SQL schemas every turn; using `supabase` CLI for routine ops (or lazy-loading the MCP) cuts constant overhead."
+    "reason": "Compare project access, account scopes and required management operations first."
   },
   {
     "id": "postgres",
     "match_names": ["postgres", "postgresql", "pg-mcp", "postgres-mcp", "mcp-server-postgres"],
-    "alternative": "`psql` CLI (read-only role) or dbhub (compact schemas)",
+    "alternative": "a read-only `psql` role or dbhub",
     "example": "psql \"$DATABASE_URL\" -c \"\\dt\"",
     "estimated_savings_pct": 85,
     "kind": "cli-swap",
-    "reason": "Shelling to `psql` avoids repeating SQL tool schemas on every non-database prompt."
+    "reason": "Check that the selected role supports the required queries and access restrictions."
   },
   {
     "id": "docker",
     "match_names": ["docker", "docker-mcp", "mcp-server-docker"],
-    "alternative": "Native `docker` / `docker compose` CLI",
+    "alternative": "the Docker CLI or Compose",
     "example": "docker ps / docker logs --tail 100",
     "estimated_savings_pct": 95,
     "kind": "cli-swap",
-    "reason": "Container commands are short and well-known by coding models; no always-on MCP schema is needed."
+    "reason": "Check access to the intended Docker context before switching."
   },
   {
     "id": "filesystem",
     "match_names": ["filesystem", "fs-mcp", "mcp-server-filesystem"],
-    "alternative": "Built-in agent file tools or `rg` / `fd`",
+    "alternative": "built-in file tools or `rg` and `fd`",
     "example": "Use native Read/Edit/Search tools",
     "estimated_savings_pct": 100,
     "kind": "redundant",
-    "reason": "Modern coding agents already ship native file read/edit/search tools; adding a filesystem MCP duplicates them every turn."
+    "reason": "Compare allowed directories and read/write permissions first."
   },
   {
     "id": "vercel",
     "match_names": ["vercel", "vercel-mcp", "vercel-plugin_vercel"],
-    "alternative": "`vercel` CLI + lazy-load MCP",
+    "alternative": "the Vercel CLI or loading tools on demand",
     "example": "vercel deploy / vercel ls / vercel env pull",
     "estimated_savings_pct": 90,
     "kind": "cli-swap",
-    "reason": "Full Vercel MCP surfaces can expose 100-300+ tool schemas; the `vercel` CLI covers common deploy/env workflows with zero schema overhead."
+    "reason": "Check team access and deployment requirements. Deferred tools may already have little overhead."
   },
   {
     "id": "chrome-devtools",
-    "match_names": ["chrome-devtools", "chrome-devtools-mcp", "chrome_devtools", "playwright", "playwright-mcp", "puppeteer"],
-    "alternative": "Enable lazy-loading / on-demand MCP loading",
+    "match_names": ["chrome-devtools", "chrome-devtools-mcp", "chrome_devtools"],
+    "alternative": "loading browser tools on demand",
     "example": "Load browser MCP only in browser-testing sessions/subagents",
     "estimated_savings_pct": 85,
     "kind": "lazy-load",
-    "reason": "Browser automation MCPs ship 20-35 large tool schemas that sit unused during pure backend/CLI coding turns."
+    "reason": "Check whether the client already defers browser tools and whether the workflow needs them."
+  },
+  {
+    "id": "playwright",
+    "match_names": ["playwright", "playwright-mcp"],
+    "alternative": "loading browser tools on demand",
+    "example": "Load browser MCP only in browser-testing sessions/subagents",
+    "estimated_savings_pct": 85,
+    "kind": "lazy-load",
+    "reason": "Check whether the client already defers browser tools and whether the workflow needs them."
+  },
+  {
+    "id": "puppeteer",
+    "match_names": ["puppeteer", "puppeteer-mcp"],
+    "alternative": "loading browser tools on demand",
+    "example": "Load browser MCP only in browser-testing sessions/subagents",
+    "estimated_savings_pct": 85,
+    "kind": "lazy-load",
+    "reason": "Check whether the client already defers browser tools and whether the workflow needs them."
   },
   {
     "id": "render",
     "match_names": ["render", "render-mcp"],
-    "alternative": "`render` CLI or lazy-load MCP",
+    "alternative": "the Render CLI or loading tools on demand",
     "example": "Enable only when debugging deploys",
     "estimated_savings_pct": 85,
     "kind": "lazy-load",
-    "reason": "Deployment platforms expose 30-50 schemas that rarely apply during local edits."
+    "reason": "Check deployment and debugging needs for this workspace."
   },
   {
     "id": "context7",
     "match_names": ["context7", "context7_context7", "context7-mcp"],
-    "alternative": "Keep lazy-loaded or use targeted web search when needed",
+    "alternative": "on-demand documentation lookup",
     "example": "Only attach during unfamiliar library setup",
     "estimated_savings_pct": 70,
     "kind": "lazy-load",
-    "reason": "Doc lookup MCPs add constant prompt overhead even when working inside known repo code."
+    "reason": "Check source quality and version coverage before changing documentation tools."
   },
   {
     "id": "sequential-thinking",
     "match_names": ["sequential-thinking", "sequentialthinking"],
-    "alternative": "Remove on reasoning models (native thinking built in)",
-    "example": "Modern thinking models already reason natively without tool-call round-trips",
+    "alternative": "testing a run without this tool",
+    "example": "Compare matched runs with and without this tool",
     "estimated_savings_pct": 100,
     "kind": "redundant",
-    "reason": "Adds an extra tool schema plus extra turn latency on models that already have built-in chain-of-thought."
+    "reason": "Compare task quality and token usage on equivalent prompts."
   },
   {
     "id": "linear",
     "match_names": ["linear", "linear-mcp", "linear-server"],
-    "alternative": "Linear CLI / GraphQL via `curl` or lazy-load MCP",
+    "alternative": "the Linear CLI or project-specific loading",
     "example": "Disable in repos not tracked in Linear",
     "estimated_savings_pct": 80,
     "kind": "lazy-load",
-    "reason": "Issue-tracker MCPs carry many CRUD schemas that only matter during planning/triage."
+    "reason": "Check issue workflows and account permissions first."
   },
   {
     "id": "slack",
     "match_names": ["slack", "slack-mcp", "mcp-server-slack"],
-    "alternative": "Lazy-load or restrict to dedicated chat/ops profile",
-    "example": "Remove from default coding config",
+    "alternative": "a dedicated Slack profile",
+    "example": "Try a separate profile for messaging tasks",
     "estimated_savings_pct": 85,
     "kind": "lazy-load",
-    "reason": "Messaging MCPs add noise and prompt-injection surface during normal coding sessions."
+    "reason": "Check which workflows need messaging access."
   },
   {
     "id": "gmail",
     "match_names": ["gmail", "gmail-mcp"],
-    "alternative": "`gmail` CLI / plugin with lazy-loading",
+    "alternative": "on-demand mail tools",
     "example": "Use a lightweight CLI invoked on demand",
     "estimated_savings_pct": 90,
     "kind": "cli-swap",
-    "reason": "Email schemas are unused on most coding turns."
+    "reason": "Check permissions and required mail operations first."
   },
   {
     "id": "kling",
     "match_names": ["kling", "kling-ai", "kling-ai_kling-ai"],
-    "alternative": "Enable only in creative/media projects",
+    "alternative": "project-specific media tools",
     "example": "Move out of global MCP config into project-level config",
     "estimated_savings_pct": 90,
     "kind": "lazy-load",
-    "reason": "Media generation MCPs expose 15+ large schemas irrelevant to standard software engineering."
+    "reason": "Check which projects require media generation."
   }
 ]
