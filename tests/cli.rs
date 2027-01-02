@@ -65,21 +65,53 @@ fn invalid_files_warn_without_leaking_contents_or_losing_valid_tools() {
     assert!(!audit(&root.path().join("absent"), &[]).status.success());
 }
 #[test]
-fn top_limits_json_without_changing_totals() {
-    let root = tempdir().unwrap();
-    for name in ["one", "two"] {
-        let dir = root.path().join("skills").join(name);
-        fs::create_dir_all(&dir).unwrap();
+fn skills_json_respects_top_without_changing_totals() {
+    let dir = tempdir().unwrap();
+    for (name, description) in [
+        ("light", "Short."),
+        (
+            "heavy",
+            "A much longer skill description that requires substantially more prompt tokens.",
+        ),
+    ] {
+        let skill = dir.path().join("skills").join(name);
+        fs::create_dir_all(&skill).unwrap();
         fs::write(
-            dir.join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: example\n---"),
+            skill.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n"),
         )
         .unwrap();
     }
-    let output = audit(root.path(), &["skills", "--top", "1"]);
-    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(data[0]["skill_count"], 2);
-    assert_eq!(data[0]["top_skills"].as_array().unwrap().len(), 1);
+
+    let run_json = |args: &[&str]| {
+        let output = audit(dir.path(), args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let report = run_json(&[]);
+    let full = &report["skills"][0];
+    let entries = full["top_skills"].as_array().unwrap();
+    assert_eq!(full["client"], "Custom");
+    assert_eq!(full["skill_count"], 2);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "heavy");
+
+    for (top, expected_len) in [("1", 1), ("0", 0), ("10", 2)] {
+        let result = run_json(&["skills", "--top", top]);
+        let summaries = result.as_array().unwrap();
+        assert_eq!(summaries.len(), 1);
+
+        let limited = &summaries[0];
+        assert_eq!(limited["client"], full["client"]);
+        assert_eq!(limited["directory"], full["directory"]);
+        assert_eq!(limited["skill_count"], full["skill_count"]);
+        assert_eq!(limited["tokens_per_turn"], full["tokens_per_turn"]);
+        assert_eq!(
+            limited["top_skills"].as_array().unwrap().as_slice(),
+            &entries[..expected_len],
+            "--top {top} must limit the ranked entries only"
+        );
+    }
 }
 
 #[test]
