@@ -1,6 +1,6 @@
 use crate::model::{McpServerFinding, Suggestion};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 const EMBEDDED_CATALOG: &str = include_str!("../data/alternatives.json");
 const TOOL_OVERLAP_THRESHOLD: f64 = 0.60;
@@ -57,9 +57,10 @@ impl Catalog {
         let savings = tokens_per_turn.saturating_mul(entry.estimated_savings_pct) / 100;
         Some(Suggestion {
             kind: entry.kind.clone(),
-            alternative: entry.alternative.clone(),
+            alternative: format!("Consider {}", entry.alternative),
             example: entry.example.clone(),
             reason: entry.reason.clone(),
+            assumed_savings_pct: (tokens_per_turn > 0).then_some(entry.estimated_savings_pct),
             estimated_savings_tokens: savings,
         })
     }
@@ -83,8 +84,7 @@ fn tool_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Option<(usize, us
     }
 }
 
-/// Marks duplicate servers sharing the same `(client, canonical_key)` OR >= 60% overlapping
-/// tool names within the same client so the second occurrence suggests removal for 100% savings.
+/// Matching tool names cannot establish account or endpoint equivalence.
 pub fn annotate_duplicates_and_suggestions(findings: &mut [McpServerFinding], catalog: &Catalog) {
     findings.sort_by(|a, b| {
         a.client
@@ -92,86 +92,70 @@ pub fn annotate_duplicates_and_suggestions(findings: &mut [McpServerFinding], ca
             .then_with(|| b.tokens_per_turn.cmp(&a.tokens_per_turn))
             .then_with(|| a.name.cmp(&b.name))
     });
-
-    let mut seen_keys: HashMap<(String, String), (String, BTreeSet<String>)> = HashMap::new();
-    let mut seen_tools: HashMap<String, Vec<(String, BTreeSet<String>)>> = HashMap::new();
-
-    for finding in findings.iter_mut() {
-        let tool_set: BTreeSet<String> = finding
-            .tool_names
+    let sets: Vec<BTreeSet<String>> = findings
+        .iter()
+        .map(|f| {
+            f.tool_names
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect()
+        })
+        .collect();
+    for i in 0..findings.len() {
+        let (previous, rest) = findings.split_at_mut(i);
+        let current = &mut rest[0];
+        current.suggestion = catalog.suggest(
+            &current.canonical_key,
+            current.tokens_per_turn.unwrap_or_default(),
+        );
+        current.duplicate_of = None;
+        current.duplicate_overlap = None;
+        // Prefer the strongest evidence, preserving scan order for ties.
+        let best = previous
             .iter()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-        let key = (finding.client.clone(), finding.canonical_key.clone());
-
-        if let Some((original_name, orig_tools)) = seen_keys.get(&key) {
-            let overlap = tool_overlap(orig_tools, &tool_set);
-            let reason = match overlap {
-                Some((m, total)) => format!("{m} of {total} tools match `{original_name}`."),
-                None => format!(
-                    "Appears to expose the same `{}` integration as `{original_name}` in {}.",
-                    finding.canonical_key, finding.client
-                ),
-            };
-            let alt = match overlap {
-                Some((m, total)) => {
-                    format!("Remove duplicate of `{original_name}` ({m}/{total} tools match)")
+            .enumerate()
+            .filter(|(_, other)| other.client == current.client)
+            .filter_map(|(j, other)| {
+                let same_key = other.canonical_key == current.canonical_key;
+                let rank = if !sets[i].is_empty() && sets[i] == sets[j] {
+                    if same_key {
+                        0
+                    } else {
+                        1
+                    }
+                } else if tool_overlap(&sets[j], &sets[i]).is_some() {
+                    2
+                } else if same_key {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, j, other))
+            })
+            .min_by_key(|(rank, _, _)| *rank);
+        if let Some((rank, j, other)) = best {
+            let (kind, label) = match rank {
+                0 => {
+                    current.duplicate_of = Some(other.name.clone());
+                    current.duplicate_overlap = Some((sets[i].len(), sets[i].len()));
+                    ("duplicate", "Matching tool set")
                 }
-                None => format!("Remove duplicate of `{original_name}`"),
+                2 => ("partial_overlap", "Partial overlap"),
+                _ => ("possible_duplicate", "Possible duplicate"),
             };
-            finding.duplicate_of = Some(original_name.clone());
-            finding.duplicate_overlap = overlap;
-            finding.suggestion = Some(Suggestion {
-                kind: "duplicate".to_string(),
-                alternative: alt,
-                example: format!("Keep only `{original_name}` enabled"),
-                reason,
-                estimated_savings_tokens: finding.tokens_per_turn,
-            });
-            continue;
-        }
-
-        // Check tool-name overlap even when server names differ completely.
-        let mut matched_by_tools: Option<(String, (usize, usize))> = None;
-        if let Some(prev_list) = seen_tools.get(&finding.client) {
-            for (orig_name, orig_tools) in prev_list {
-                if let Some(ov) = tool_overlap(orig_tools, &tool_set) {
-                    matched_by_tools = Some((orig_name.clone(), ov));
-                    break;
-                }
-            }
-        }
-
-        if let Some((orig_name, (m, total))) = matched_by_tools {
-            finding.duplicate_of = Some(orig_name.clone());
-            finding.duplicate_overlap = Some((m, total));
-            finding.suggestion = Some(Suggestion {
-                kind: "duplicate".to_string(),
-                alternative: format!("Remove duplicate of `{orig_name}` ({m}/{total} tools match)"),
-                example: format!("Keep only `{orig_name}` enabled"),
+            current.suggestion = Some(Suggestion {
+                kind: kind.into(),
+                alternative: format!("{label} with `{}` — review before disabling", other.name),
+                example: "Compare accounts, scopes and unique tools".into(),
                 reason: format!(
-                    "{m} of {total} tool names overlap with `{orig_name}` despite different server names."
+                    "{} shared tool names. Access may differ.",
+                    sets[i].intersection(&sets[j]).count()
                 ),
-                estimated_savings_tokens: finding.tokens_per_turn,
+                assumed_savings_pct: None,
+                estimated_savings_tokens: 0,
             });
-        } else {
-            seen_keys.insert(key, (finding.name.clone(), tool_set.clone()));
-            if tool_set.len() >= 2 {
-                seen_tools
-                    .entry(finding.client.clone())
-                    .or_default()
-                    .push((finding.name.clone(), tool_set));
-            }
-            finding.suggestion = catalog.suggest(&finding.canonical_key, finding.tokens_per_turn);
         }
     }
-
-    findings.sort_by(|a, b| {
-        a.client
-            .cmp(&b.client)
-            .then_with(|| b.tokens_per_turn.cmp(&a.tokens_per_turn))
-            .then_with(|| a.name.cmp(&b.name))
-    });
 }
 
 #[cfg(test)]
@@ -191,10 +175,11 @@ mod tests {
             canonical_key: catalog.canonical_key(name),
             client: client.to_string(),
             config_path: PathBuf::from("test"),
-            tool_count: tools.len(),
+            tool_count: Some(tools.len()),
             tool_names: tools.iter().map(|s| s.to_string()).collect(),
             measured: true,
-            tokens_per_turn: tokens,
+            accuracy: "estimated".into(),
+            tokens_per_turn: Some(tokens),
             duplicate_of: None,
             duplicate_overlap: None,
             suggestion: None,
@@ -227,10 +212,7 @@ mod tests {
         assert_eq!(dup.duplicate_of.as_deref(), Some("supabase"));
         assert_eq!(dup.duplicate_overlap, Some((2, 2)));
         assert_eq!(dup.suggestion.as_ref().unwrap().kind, "duplicate");
-        assert_eq!(
-            dup.suggestion.as_ref().unwrap().estimated_savings_tokens,
-            2000
-        );
+        assert_eq!(dup.suggestion.as_ref().unwrap().estimated_savings_tokens, 0);
 
         let cursor = findings.iter().find(|f| f.client == "Cursor").unwrap();
         assert!(cursor.duplicate_of.is_none());
@@ -259,8 +241,10 @@ mod tests {
         annotate_duplicates_and_suggestions(&mut findings, &catalog);
 
         let dup = findings.iter().find(|f| f.name == "beta_browser").unwrap();
-        assert_eq!(dup.duplicate_of.as_deref(), Some("alpha_tools"));
-        assert_eq!(dup.duplicate_overlap, Some((3, 4)));
+        assert!(dup.duplicate_of.is_none());
+        let advice = dup.suggestion.as_ref().unwrap();
+        assert_eq!(advice.kind, "partial_overlap");
+        assert_eq!(advice.estimated_savings_tokens, 0);
     }
 
     #[test]
@@ -286,5 +270,50 @@ mod tests {
 
         let tiny = findings.iter().find(|f| f.name == "tiny_lookup").unwrap();
         assert!(tiny.duplicate_of.is_none());
+    }
+
+    #[test]
+    fn exact_match_beats_earlier_overlap_and_ignores_case() {
+        let c = Catalog::load_embedded();
+        let mut rows = vec![
+            sample_finding("Custom", "first", 300, &["a", "b", "c", "x"], &c),
+            sample_finding("Custom", "second", 200, &["a", "b", "c", "execute_sql"], &c),
+            sample_finding(
+                "Custom",
+                "second_mcp",
+                100,
+                &["a", "b", "c", "Execute_SQL"],
+                &c,
+            ),
+            sample_finding("Custom", "third", 90, &["a", "b", "c", "execute_sql"], &c),
+        ];
+        annotate_duplicates_and_suggestions(&mut rows, &c);
+        assert_eq!(rows[2].duplicate_of.as_deref(), Some("second"));
+        assert!(rows[2]
+            .suggestion
+            .as_ref()
+            .unwrap()
+            .alternative
+            .contains("\u{2014} review"));
+        assert_eq!(
+            rows[3].suggestion.as_ref().unwrap().kind,
+            "possible_duplicate"
+        );
+    }
+
+    #[test]
+    fn catalog_assumptions_are_bounded_and_aliases_unambiguous() {
+        let catalog = Catalog::load_embedded();
+        let mut names = BTreeSet::new();
+        for entry in &catalog.entries {
+            assert!(entry.estimated_savings_pct <= 100);
+            for name in &entry.match_names {
+                assert!(
+                    names.insert(name.to_ascii_lowercase()),
+                    "ambiguous alias {name}"
+                );
+                assert_eq!(catalog.canonical_key(name), entry.id);
+            }
+        }
     }
 }
