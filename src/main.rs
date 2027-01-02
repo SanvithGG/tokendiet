@@ -70,8 +70,13 @@ fn main() {
 
     let output = match cli.command {
         Some(Commands::Skills { top }) => match cli.format {
-            OutputFormat::Json => serde_json::to_string_pretty(&report.skills)
-                .expect("serializing skills cannot fail"),
+            OutputFormat::Json => {
+                let mut skills = report.skills;
+                for summary in &mut skills {
+                    summary.top_skills.truncate(top);
+                }
+                serde_json::to_string_pretty(&skills).expect("serializing skills cannot fail")
+            }
             OutputFormat::Markdown => render::render_skills_markdown(&report, top),
             OutputFormat::Table => render::render_skills(&report, top, use_color),
         },
